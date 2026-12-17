@@ -1,0 +1,110 @@
+--NoteDatabase--
+
+A `NoteDatabase` é uma `abstract class` porque tu só **declaras o que a base de dados deve ter**, 
+e o Room **escreve a parte que a faz funcionar**: durante a compilação, o KSP lê a anotação `@Database` e 
+gera automaticamente uma classe chamada `NoteDatabase_Impl`, que herda da tua, implementa a função `noteDao()` 
+e contém o código para criar a tabela `Note` no SQLite. A função `noteDao()` também é `abstract` (não tem corpo) precisamente por isso,
+e como uma classe abstrata não pode ser criada diretamente com `NoteDatabase()`, usas o `Room.databaseBuilder(...)`, 
+que encontra a classe gerada e devolve um objeto dela. Não é uma `interface` porque a tua classe precisa de herdar de `RoomDatabase`, 
+que já traz a lógica comum (abrir a ligação, gerir transações e migrações), e uma interface não pode herdar de uma classe.
+
+
+Este código define a base de dados local da app com o Room: a anotação `@Database` indica que há uma tabela (`Note`) 
+e que a estrutura está na versão 1, a função `noteDao()` dá acesso às operações sobre as notas (inserir, listar, apagar, 
+conforme o que definires no `NoteDao`), e o `companion object` aplica o padrão *Singleton*, em que `getDatabase()` 
+cria a base de dados `note_database` na primeira chamada e depois reutiliza a mesma instância, usando `@Volatile` e `synchronized` 
+para funcionar com várias *threads* (idealmente com uma segunda verificação de `INSTANCE` dentro do bloco, para nunca criar duas instâncias).
+
+--NoteDao--
+É o DAO das notas: a interface que define o que a app pode fazer com a tabela notes. O Room gera o código por trás de cada função.
+
+getAllNotes() devolve todas as notas, ordenadas por timestamp da mais recente para a mais antiga (DESC). Como devolve um Flow, a lista é atualizada automaticamente sempre que a tabela muda.
+insertNote(note) guarda uma nova nota.
+deleteNote(note) apaga a nota que tiver a mesma chave primária (id) do objeto que passas.
+
+O suspend indica que inserir e apagar têm de ser chamados a partir de uma coroutine, para não bloquear o ecrã. 
+O getAllNotes() não precisa de suspend, porque o Flow só executa a consulta quando é recolhido (collect).
+
+--NoteRepository--
+O NoteRepository é um intermediário entre o resto da app e o DAO:
+
+ecrã → ViewModel → Repository → DAO → base de dados
+
+Ele recebe o noteDao no construtor e usa-o:
+
+allNotes é a lista de todas as notas.
+insert e delete apenas passam o pedido ao DAO.
+
+Agora parece repetitivo, mas a vantagem é que o ViewModel não precisa de saber de onde vêm os dados. Se um dia vierem também de um servidor, mudas sobretudo o Repository.
+
+O Flow é um fluxo de dados que pode entregar vários valores ao longo do tempo. Um List<Note> é uma fotografia das notas naquele momento; um Flow<List<Note>> vai entregando uma lista nova sempre que a tabela muda.
+
+Por exemplo:
+
+Começas a observar e recebes [].
+Inseres uma nota e recebes [nota1].
+Inseres outra e recebes [nota2, nota1].
+Apagas a primeira e recebes [nota2].
+
+--NoteViewModel--
+O NoteViewModel é o intermediário entre o ecrã e o Repository e sobrevive à rotação do telemóvel: no init cria a base de dados,
+obtém o DAO, monta o Repository e converte o Flow das notas num StateFlow (allNotes); guarda em noteTitle e noteContent o texto dos campos,
+ que o ecrã só pode ler e altera através de updateTitle() e updateContent(); e usa saveNote() para guardar a nota (se o título ou o conteúdo não estiver vazio)
+ e limpar os campos, e deleteNote() para apagar uma nota, ambas dentro de viewModelScope.launch, porque as funções do Repository são suspend.
+
+--Flow vs StateFlow--
+Pensa assim: o **`Flow`** é como uma **transmissão que só começa quando ligas**, e o **`StateFlow`** é como um **quadro de avisos** que mostra sempre a informação mais recente.
+
+- **`Flow`:** não guarda nada. Se perguntares "quais são as notas agora?", não há um valor para ler; tens de o observar e esperar que ele entregue a lista.
+- **`StateFlow`:** tem sempre um valor guardado. Quem chegar, mesmo atrasado, vê logo o último.
+
+No teu código:
+
+```kotlin
+repository.allNotes          // Flow: não tem .value
+viewModel.allNotes.value     // StateFlow: a lista guardada neste momento
+```
+
+Imagina que rodas o telemóvel e o ecrã é recriado:
+
+- **Observando o `Flow` diretamente:** o novo ecrã começa a recolha de novo, o Room volta a consultar a base de dados e, até lá, vês a lista vazia.
+- **Observando o `StateFlow`:** o novo ecrã recebe imediatamente a lista que o ViewModel já tinha guardada.
+
+Resumindo: o **`Flow` traz os dados** da base de dados, e o **`StateFlow` guarda o último resultado** para o ecrã.
+
+:: cria uma referência a uma função: estás a entregar a própria função, sem a executar.
+
+O onValueChange espera uma função que receba uma String, e o updateContent é exatamente isso. Por isso estas duas formas fazem o mesmo
+
+--PARA VER A BD--
+
+Usa o Database Inspector do Android Studio:
+
+Corre a app num emulador ou telemóvel com Android 8.0 (API 26) ou superior.
+Abre View → Tool Windows → App Inspection.
+Escolhe o separador Database Inspector e, se for pedido, o processo ao.co.isptec.aplm.noteswithdb.
+Expande note_database e faz duplo clique na tabela notes.
+
+---------EXERCICIO 2---------
+Parte 5
+1.
+Camada Local First (NoteDao):
+◦
+Adicionados os métodos insertNotes(notes: List<Note>) e deleteAllNotes(), além de configurar OnConflictStrategy.REPLACE nas inserções.
+◦
+O getAllNotes() continua a retornar um Flow<List<Note>> directamente da base de dados local Room.
+2.
+Repositório (SupabaseNoteRepository):
+◦
+Agora recebe o NoteDao no construtor.
+◦
+Expõe o fluxo de notas vindas da base de dados local (getNotes()).
+◦
+Implementa o método refreshNotes(), que descarrega as notas mais recentes do Supabase e actualiza a cache local (Room), garantindo que a aplicação funciona offline ou com conectividade limitada.
+3.
+ViewModel (NoteViewModel):
+◦
+Subcreve o fluxo de dados local emitido pelo repositório (repository.getNotes()), mantendo a UI sempre actualizada de forma reativa.
+◦
+Efectua sincronizações com o Supabase no arranque, ao guardar/apagar notas e através de atualizações em tempo real (Realtime).
+
